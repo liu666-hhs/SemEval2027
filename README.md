@@ -19,7 +19,10 @@
 
 - `SFT/`：包含监督微调脚本及多线程图像预处理逻辑。
 - `score.py`：官方评测脚本（依赖 `backbone.py` 和 `sacrebleu`）。
+- 
 sft   基线   跑2轮  [{'BERTScore-F1': 0.87041, 'BERTScore-P': 0.873859, 'BERTScore-R': 0.868715, 'BLEU': 36.4159, 'ROUGE-L': 0.545492, 'Coverage': 1.0}]
+
 sft+ LLRD + EMA  跑1轮 [{'BERTScore-F1': 0.87065, 'BERTScore-P': 0.875037, 'BERTScore-R': 0.867998, 'BLEU': 36.4542, 'ROUGE-L': 0.545982, 'Coverage': 1.0}]
+
 sft+ LLRD + EMA  跑2轮[{'BERTScore-F1': 0.871499, 'BERTScore-P': 0.87599, 'BERTScore-R': 0.868671, 'BLEU': 36.9931, 'ROUGE-L': 0.550952, 'Coverage': 1.0}]
 
