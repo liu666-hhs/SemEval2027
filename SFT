@@ -1,17 +1,76 @@
+import re
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import torch
 from PIL import Image
+import torch.nn.functional as F
 from unsloth import FastModel, FastVisionModel, UnslothVisionDataCollator
 from trl import SFTConfig, SFTTrainer
-from datasets import Dataset,  Sequence, load_dataset,concatenate_datasets
+from datasets import Dataset,  Sequence, load_dataset
 from datasets import Dataset, Sequence, load_dataset, Image as HFImage
 from bert_score import score
 import bert_score.utils as bert_score_utils
 from eos_fix import cut_at_leak, resolve_eos_ids   # 修 <|im_end|> 停不下来的问题
-_original_sent_encode = bert_score_utils.sent_encode
+from transformers import TrainerCallback
 
+_original_sent_encode = bert_score_utils.sent_encode
+def _unwrap_output_cast(fw, max_depth=6):
+    """绕开 accelerate 的 ConvertOutputsToFp32。
+
+    它在 model.forward 外面套了一层 `convert_outputs_to_fp32`，会把**整个**输出
+    递归转成 float32。9B 模型的 [B, L, V] logits（B=8/L=1900/V≈152k）在 bf16 下
+    是 4.6GB，转一次就是 9.24GB，必然 OOM（实测要额外 8.87GiB）。
+    这一层只是 fp16 的数值兼容措施，我们只要 bf16 的 logits，剥掉即可。
+    """
+    for _ in range(max_depth):
+        inner = getattr(fw, "model_forward", None)
+        if inner is None or inner is fw:
+            break
+        fw = inner
+    return fw
+class RDropSFTTrainer(SFTTrainer):
+
+    def __init__(self, *args, rdrop_alpha=0.5, rdrop_log_every=25,
+                 rdrop_warmup=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rdrop_alpha = float(rdrop_alpha)
+        self.rdrop_log_every = rdrop_log_every
+        self.rdrop_warmup = rdrop_warmup
+        self._rdrop_calls = 0
+        self._fell_back = False
+
+
+    def _logits(self, model, inputs):
+        # 不传 labels：绕开 Unsloth 的 fused-CE（它可能不返回 logits）
+        kw = {k: v for k, v in inputs.items() if k != "labels"}
+        kw["use_cache"] = False
+        # 仍要剥掉 accelerate 的 fp32 转换层，否则 [B,L,V] 从 4.6G 涨到 9.2G 直接 OOM
+        fwd =model.forward
+        return fwd(**kw).logits
+
+    def compute_loss(self, model, inputs, return_outputs=False,
+                     num_items_in_batch=None, **kw):
+        labels = inputs['labels']
+        lg1 = self._logits(model, inputs)
+        m = (labels[:, 1:] != -100)
+        tgt = labels[:, 1:][m]
+        f1 = lg1[:, :-1][m].float()
+        # ---- 第二遍前向（dropout mask 不同）----
+        lg2 = self._logits(model, inputs)
+        f2 = lg2[:, :-1][m].float()
+        ce = 0.5 * (F.cross_entropy(f1, tgt) + F.cross_entropy(f2, tgt))
+        p1 = F.log_softmax(f1, dim=-1)
+        p2 = F.log_softmax(f2, dim=-1)
+        kl = 0.5 * (F.kl_div(p1, p2, log_target=True, reduction="batchmean")
+                    + F.kl_div(p2, p1, log_target=True, reduction="batchmean"))
+        scale = min(1.0, self._rdrop_calls /200)
+        alpha = self.rdrop_alpha * scale
+        loss = ce + alpha * kl
+
+        self._rdrop_calls += 1
+
+        return (loss, None) if return_outputs else loss
 
 def _sent_encode_compat(tokenizer, sent):
     # Transformers 5 的 RoBERTa 分词器不再提供旧的空文本编码接口。
@@ -27,16 +86,116 @@ def prepare_example(example):
 
 bert_score_utils.sent_encode = _sent_encode_compat
 
-max_seq_length = 1700   # MAX_SIDE=800 下实测最长样本 761 token，余量 ~26%
+max_seq_length = 1900
 MAX_SIDE=1200
 w = load_dataset("parquet", data_files=r"/hy-tmp/ll/train_en.parquet",split="train")
 IMAGE_ROOT = r"/hy-tmp/ll/images_mena_train"
+N = 10000
+class LoRAEMA:
+    def __init__(self, model, beta=0.995, start_step=200):
+        """
+        beta:       滑动平均系数，越接近 1 越平滑但窗口越大
+                    ~1250 步 → 0.995（窗口~200）
+                    ~2500 步 → 0.997（窗口~333）
+        start_step: 从第几步开始更新 EMA（避开 warmup 期的剧烈变化）
+        """
+        self.beta = beta
+        self.start_step = start_step
+        self.step = 0
+        # 只对可训练参数（LoRA）建 shadow，用 float32 避免 bf16 精度损失累积
+        self.shadow = {
+            n: p.detach().clone().float()
+            for n, p in model.named_parameters() if p.requires_grad
+        }
+        print(f"[EMA] 初始化：{len(self.shadow)} 个可训练张量，"
+              f"beta={beta}, start_step={start_step}")
 
+    @torch.no_grad()
+    def update(self, model):
+        self.step += 1
+        if self.step < self.start_step:      # 稳定前不更新
+            return
+        for n, p in model.named_parameters():
+            if p.requires_grad and n in self.shadow:
+                self.shadow[n].mul_(self.beta).add_(
+                    p.detach().float(), alpha=1 - self.beta
+                )
+
+    @torch.no_grad()
+    def copy_to(self, model):
+        """把 EMA 参数写回模型（保存/推理用）。"""
+        for n, p in model.named_parameters():
+            if p.requires_grad and n in self.shadow:
+                p.data.copy_(self.shadow[n].to(p.device, p.dtype))
+
+    def param_diff(self, model):
+        """监控用：当前参数与 EMA 的平均绝对差。"""
+        diffs = []
+        for n, p in model.named_parameters():
+            if p.requires_grad and n in self.shadow:
+                diffs.append((p.detach().float() - self.shadow[n]).abs().mean().item())
+        return sum(diffs) / max(len(diffs), 1)
+
+
+class EMACallback(TrainerCallback):
+    """每步更新 EMA，并定期打印差异用于监控。"""
+    def __init__(self, ema, log_every=500):
+        self.ema = ema
+        self.log_every = log_every
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if model is not None:
+            self.ema.update(model)
+            if (state.global_step % self.log_every == 0
+                    and self.ema.step >= self.ema.start_step):
+                d = self.ema.param_diff(model)
+                print(f"[EMA] step={state.global_step}, "
+                      f"参数与EMA平均差={d:.6e}")
+def build_llrd_param_groups(
+    model,
+    top_lr=5e-4,          # 顶层 LoRA 学习率（语言层最顶层）
+    decay=0.9,            # 层间衰减系数
+    head_lr=1e-4,         # 非层内参数（embed / lm_head / 视觉 patch_embed 的 LoRA）
+    vision_lr=3e-4,       # 视觉层 LoRA 学习率；None 表示用 head_lr 统一
+    weight_decay=0.001,
+    no_decay_keywords=("bias", "norm", "Norm"),
+    verbose=True,
+):
+    param_groups=[]
+    groups={}
+    for name, param in model.named_parameters():
+        if param.requires_grad is True:
+            print(f"[LLRD] 参数: {name}")
+            m_lang = re.search(r"\.layers\.(\d+)\.", name)
+            m_vis  = re.search(r"\.blocks\.(\d+)\.", name)
+            l1=int(m_lang.group(1)) if m_lang else None
+            l2=int(m_vis.group(1)) if m_vis else None
+            print(l1)
+            print(l2)
+            if l1 is not None:
+                lr = top_lr * (decay ** (31 - l1))
+            elif l2 is not None:
+                lr = vision_lr * (decay ** (26 - l2))
+            else:
+                continue                 # 你模型没有 embed/lm_head 的 LoRA，直接跳过
+
+            groups.setdefault((round(lr, 12), weight_decay), []).append(param)
+
+    param_groups = []
+    for (lr, wd), params in sorted(groups.items(), key=lambda x: -x[0][0]):
+        param_groups.append({"params": params, "lr": lr, "weight_decay": wd})
+        if verbose:
+            print(f"[LLRD] lr={lr:.3e}, wd={wd}, n_tensors={len(params)}")
+    return param_groups
 def make_prompt(q):
     return (
-        "Look at the image and answer the question in 1–2 sentences."
-        "Do not deviate from the question, and do not fabricate."
-        f"\n\nQuestion: {q}"
+        "You are a cultural knowledge assistant. You are given an image and a question about it.\n\n"
+        "Answer briefly and openly in 1-2 sentences. Your answer must be:\n"
+        "- Semantically correct\n"
+        "- Grounded in what is actually visible in the image\n"
+        "- Consistent with the cultural context of the image\n\n"
+        "Do not deviate from the question, and do not fabricate information.\n\n"
+        f"Question: {q}"
     )
 def load_image(path):
     with Image.open(path) as im:
@@ -57,39 +216,15 @@ def load_image_column(example):
                 ]},
             ]
         }
-N=len(w)
-nn=len(w)-1
-def load_image_column1(example,idx):
-    l1=nn-idx
-    ll =r"/hy-tmp/ll/0ff41bd5ad6eddc443ed3cf631dbb6fd526633b0.png"
-    h2="The image does not contain what you mentioned."
-    h1=w[l1]["answer"]
-    h1=h2
-    return {
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "image", "image":ll},
-                    {"type": "text", "text":make_prompt(example['question'])},
-                ]},
-                {"role": "assistant", "content": [
-                    {"type": "text", "text":h1},
-                ]},
-            ]
-        }
 
-ll=load_dataset("parquet", data_files=r"/hy-tmp/ll/train_en.parquet",split="train")
-ll= ll.select(range(100)) 
-ff=ll.map(load_image_column1,with_indices=True)
+
 w = w.select(range(N)) 
-
-gg = w.map(load_image_column)
-dataset=concatenate_datasets([gg,ff])
-dataset = dataset.shuffle(seed=42)
+dataset = w.map(load_image_column,num_proc=16)
 model, tokenizer = FastVisionModel.from_pretrained(
     model_name = r"/hy-tmp/models/Qwen3.5-9B",
     max_seq_length = max_seq_length,
-    load_in_4bit = True,   # MoE QLoRA not recommended, dense 27B is fine
-    load_in_16bit = False,     # bf16/16-bit LoRA
+    load_in_4bit = False,   # MoE QLoRA not recommended, dense 27B is fine
+    load_in_16bit =True,     # bf16/16-bit LoRA
     full_finetuning = False,
     device_map = "cuda",
 )
@@ -110,37 +245,72 @@ model = FastVisionModel.get_peft_model(
     loftq_config = None,               # And LoftQ   # Optional now! Can specify a list if needed
 )
 FastVisionModel.for_training(model) # Enable for training!
+llrd_groups = build_llrd_param_groups(
+    model,
+    top_lr=2e-4,       # 顶层语言层 LoRA lr（原来你是全模型 1e-4）
+    decay=1,         # 数据 1000 条偏少，取 0.9 让底层更保守
+    head_lr=1e-4,      # embed / lm_head 的 LoRA
+    vision_lr=2e-5,    # 视觉层也分层；不想分层就传 None（= head_lr）
+    weight_decay=0.001,
+)
 
+optimizer = torch.optim.AdamW(
+    llrd_groups,
+    betas=(0.9, 0.999),
+    eps=1e-8,
+)
+ema = LoRAEMA(model, beta=0.95, start_step=50)
 # 修改后（告诉它只计算 assistant 答案部分的 Loss）
-trainer = SFTTrainer(
-    model = model,
-    tokenizer = tokenizer,
-    data_collator =UnslothVisionDataCollator(model, tokenizer,  resize="max",train_on_responses_only=True,formatting_func=prepare_example,instruction_part="<|im_start|>user\n", response_part="<|im_start|>assistant\n<think>\n\n</think>\n\n"), # Must use!
-    train_dataset = dataset,
-    args = SFTConfig(
-        per_device_train_batch_size = 2,
-        gradient_accumulation_steps = 16,
-        warmup_ratio = 0.1,
-        num_train_epochs = 1,
-        # num_train_epochs = 2, # Set this instead of max_steps for full training runs
-        learning_rate = 2e-4,
-        logging_steps = 1,
-        optim = "adamw_8bit",
-        weight_decay = 0.003,
-        lr_scheduler_type = "linear",
-        seed = 3407,
-        output_dir = "/hy-tmp/ll/outputs",
-        report_to = "none",     # For Weights and Biases
+trainer =  RDropSFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    data_collator=UnslothVisionDataCollator(
+        model, tokenizer,
+        resize="max",
+        train_on_responses_only=True,
+        formatting_func=prepare_example,
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    ),
+    train_dataset=dataset,
+    optimizers=(optimizer, None),   # ← 关键：传自定义 optimizer；scheduler 交给 Trainer 自动建
+    args=SFTConfig(
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=4,
+        warmup_ratio=0.05,
+        num_train_epochs=1,
+        learning_rate=1e-4,          # 会被 optimizer 覆盖，保留无妨
+        logging_steps=1,
+        # optim="adamw_8bit",        # ← 删掉或注释！与自定义 optimizer 冲突
+        weight_decay=0.001,          # Trainer 里这个字段在自定义 optimizer 下不生效，仅保留兼容
+        lr_scheduler_type="linear",
+        seed=3407,
+        output_dir="outputs",
+        report_to="none",
         bf16=True,
-        remove_unused_columns = False,
-        dataset_text_field = "",
-        dataset_kwargs = {"skip_prepare_dataset": True},
-        max_length = max_seq_length,
+        remove_unused_columns=False,
+        dataset_text_field="",
+        dataset_kwargs={"skip_prepare_dataset": True},
+        max_length=max_seq_length,
     ),
 )
+trainer.add_callback(EMACallback(ema, log_every=500))
 trainer.train()
-model.save_pretrained(r"/hy-tmp/ll/qwen3_5_lora199_model")
-tokenizer.save_pretrained(r"/hy-tmp/ll/qwen3_5_lora199_model")
+NORMAL_DIR = r"/hy-tmp/models/qwen3_5_lora210_model"
+EMA_DIR    = r"/hy-tmp/models/qwen3_5_lora210_ema"
+
+# (a) 先存普通版：当前 model 里就是训练最后一步的参数
+model.save_pretrained(NORMAL_DIR)
+tokenizer.save_pretrained(NORMAL_DIR)
+print(f"✅ 普通 checkpoint 已存：{NORMAL_DIR}")
+
+# (b) 把 EMA 参数写回模型，再存 EMA 版
+ema.copy_to(model)
+model.save_pretrained(EMA_DIR)
+tokenizer.save_pretrained(EMA_DIR)
+print(f"✅ EMA checkpoint 已存：{EMA_DIR}")
+
+print("\n下一步：用评测脚本分别跑 ckpt_normal 和 ckpt_ema 的 BERTScore，选分高的用。")
 # print("LoRA 适配器已保存至 qwen3_5_lora_model 文件夹")
 # FastVisionModel.for_inference(model)
 # # 1. 切推理模式
