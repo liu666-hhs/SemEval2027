@@ -19,19 +19,7 @@
 
 - `SFT/`：包含监督微调脚本及多线程图像预处理逻辑。
 - `score.py`：官方评测脚本（依赖 `backbone.py` 和 `sacrebleu`）。
-
-### 1. SFT (监督微调) 阶段
-- **核心配置**：
-  - `batch_size=4`, `gradient_accumulation_steps=8`
-  - `learning_rate=2e-4`, `max_seq_length=1200`
-  - 微调模块：`finetune_vision_layers=True`, `finetune_language_layers=True`
-
-奖励函数 (Reward Function)：
-使用 jhu-clsp/mmBERT-base 模型计算 BERTScore F1（提取第 17 层特征）。
-
-<img width="485" height="93" alt="image" src="https://github.com/user-attachments/assets/9b62725b-867d-4d2a-8d47-9563b91074fe" />
-
-当前分数
-<img width="656" height="22" alt="image" src="https://github.com/user-attachments/assets/3a2bd945-00f4-41fd-92c6-0c3e9ca8e461" />
-错点：认不清图片文字还有文化地点
+sft   基线   跑2轮  [{'BERTScore-F1': 0.87041, 'BERTScore-P': 0.873859, 'BERTScore-R': 0.868715, 'BLEU': 36.4159, 'ROUGE-L': 0.545492, 'Coverage': 1.0}]
+sft+ LLRD + EMA  跑1轮 [{'BERTScore-F1': 0.87065, 'BERTScore-P': 0.875037, 'BERTScore-R': 0.867998, 'BLEU': 36.4542, 'ROUGE-L': 0.545982, 'Coverage': 1.0}]
+sft+ LLRD + EMA  跑2轮[{'BERTScore-F1': 0.871499, 'BERTScore-P': 0.87599, 'BERTScore-R': 0.868671, 'BLEU': 36.9931, 'ROUGE-L': 0.550952, 'Coverage': 1.0}]
 
