@@ -1,0 +1,196 @@
+"""单卡运行。python qwen9b_baseline.py --help 查看训练和预测参数。"""
+import argparse
+import json
+import os
+import random
+import sys
+from pathlib import Path
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Qwen3.5-9B MENA 英文视觉问答基线")
+    parser.add_argument("mode", choices=["train", "zero", "predict"], nargs="?", default="train",
+                        help="train 训练 LoRA，zero 基座零样本预测，predict 加载训练结果预测")
+    parser.add_argument("--seed", type=int, default=3407)
+    parser.add_argument("--data", type=Path, default=Path("/hy-tmp/ll"))
+    parser.add_argument("--model", default="/hy-tmp/models/Qwen3.5-9B")
+    parser.add_argument("--run", type=Path, help="每次重复实验指定独立目录")
+    parser.add_argument("--side", type=int, default=1200)
+    parser.add_argument("--max-length", type=int, default=1900)
+    parser.add_argument("--limit", type=int, help="仅处理前 N 条，用于试跑")
+    parser.add_argument("--strict", action="store_true", help="遇到 PyTorch 已知非确定性算子时报错")
+    args = parser.parse_args()
+    if not 0 <= args.seed < 2**32:
+        parser.error("seed 应在 0 到 4294967295 之间")
+    if args.side <= 0 or args.max_length <= 0 or (args.limit is not None and args.limit <= 0):
+        parser.error("图片边长、序列长度和样本数必须为正数")
+    args.run = args.run or Path(f"runs/baseline_seed{args.seed}")
+    return args
+
+
+def make_prompt(q):
+    return (
+        "You are a cultural knowledge assistant. You are given an image and a question about it.\n\n"
+        "Answer briefly and openly in 1-2 sentences. Your answer must be:\n"
+        "- Semantically correct\n"
+        "- Grounded in what is actually visible in the image\n"
+        "- Consistent with the cultural context of the image\n\n"
+        "Do not deviate from the question, and do not fabricate information.\n\n"
+        f"Question: {q}"
+    )
+
+
+def main():
+    args = parse_args()
+    # Python 在解释器启动时读取哈希种子。只在直接运行脚本时重启一次。
+    if os.environ.get("PYTHONHASHSEED") != str(args.seed):
+        os.environ["PYTHONHASHSEED"] = str(args.seed)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+
+    from unsloth import FastVisionModel, UnslothVisionDataCollator
+    import numpy as np
+    import torch
+    from datasets import load_dataset
+    from PIL import Image
+    from trl import SFTConfig, SFTTrainer
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=not args.strict)
+
+    training = args.mode == "train"
+    split = "train" if training else "dev"
+    image_root = args.data / f"images_mena_{split}"
+    rows = load_dataset("parquet", data_files=str(args.data / f"{split}_en.parquet"), split="train")
+    if args.limit:
+        rows = rows.select(range(min(args.limit, len(rows))))
+    args.run.mkdir(parents=True, exist_ok=True)
+    adapter = args.run / "adapter"
+    output = args.run / f"{args.mode}_dev_en_{args.side}.jsonl"
+    if (training and adapter.exists()) or (not training and output.exists()):
+        raise FileExistsError(f"已有实验结果，请使用独立的 --run 目录或先备份结果：{args.run}")
+    if args.mode == "predict" and not (adapter / "adapter_config.json").is_file():
+        raise FileNotFoundError(f"找不到 LoRA，请指定训练时的 --run 目录：{adapter}")
+    print(f"mode={args.mode}, seed={args.seed}, side={args.side}, rows={len(rows)}, run={args.run}")
+
+    def load_image(path):
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+        image.thumbnail((args.side, args.side), Image.Resampling.LANCZOS)
+        return image
+
+    def user_message(row):
+        return {"role": "user", "content": [
+            {"type": "image", "image": str(image_root / row["image"])},
+            {"type": "text", "text": make_prompt(row["question"])},
+        ]}
+
+    model, processor = FastVisionModel.from_pretrained(
+        model_name=str(adapter) if args.mode == "predict" else args.model,
+        max_seq_length=args.max_length, load_in_4bit=False, load_in_16bit=True,
+        full_finetuning=False, device_map="cuda",
+    )
+    if not training:
+        FastVisionModel.for_inference(model)
+        model.eval()
+        tok = processor.tokenizer
+        eos = model.generation_config.eos_token_id
+        stops = list(eos) if isinstance(eos, (list, tuple)) else [eos]
+        stops.extend([tok.eos_token_id, tok.get_vocab().get("<|im_end|>")])
+        stops = sorted({token for token in stops if token is not None})
+        tmp = output.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as stream, torch.inference_mode():
+            for row in rows:
+                message = user_message(row)
+                image = load_image(message["content"][0].pop("image"))
+                prompt = processor.apply_chat_template(
+                    [message], tokenize=False, add_generation_prompt=True, enable_thinking=False,
+                )
+                inputs = processor(text=[prompt], images=[image], add_special_tokens=False,
+                                   return_tensors="pt").to("cuda")
+                length = inputs["input_ids"].shape[1]
+                if length + 100 > args.max_length:
+                    raise ValueError(f"{row['id']} 需要至少 {length + 100} tokens，请增加 --max-length")
+                generated = model.generate(**inputs, do_sample=False, num_beams=1,
+                                           max_new_tokens=100, eos_token_id=stops,
+                                           pad_token_id=tok.pad_token_id)
+                answer = tok.decode(generated[0, length:], skip_special_tokens=True).strip()
+                if not answer:
+                    raise ValueError(f"{row['id']} 生成空答案")
+                stream.write(json.dumps({"id": row["id"], "answer": answer}, ensure_ascii=False) + "\n")
+        tmp.replace(output)
+        print(output)
+        return
+
+    def format_row(row):
+        assistant = {"role": "assistant", "content": [{"type": "text", "text": row["answer"]}]}
+        return {"messages": [user_message(row), assistant]}
+
+    def prepare_example(example):
+        image_item = example["messages"][0]["content"][0]
+        image_item["image"] = load_image(image_item["image"])
+        return example
+
+    dataset = rows.map(format_row, remove_columns=rows.column_names)
+    model = FastVisionModel.get_peft_model(
+        model, finetune_vision_layers=True, finetune_language_layers=True,
+        finetune_attention_modules=True, finetune_mlp_modules=True,
+        r=32, lora_alpha=64, lora_dropout=0.05, bias="none",
+        use_gradient_checkpointing="unsloth", random_state=args.seed,
+    )
+    FastVisionModel.for_training(model)
+    groups = {"vision": [], "language": [], "other": []}
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if any(part in name for part in (".visual.", ".vision_tower.", ".vision_model.", ".blocks.")):
+            groups["vision"].append(parameter)
+        elif ".layers." in name:
+            groups["language"].append(parameter)
+        else:
+            groups["other"].append(parameter)
+            print("其他可训练参数", name)
+    print("可训练张量数", {key: len(values) for key, values in groups.items()})
+    if not groups["vision"] or not groups["language"]:
+        raise RuntimeError("未匹配到视觉层或语言层，请检查 LoRA 参数名称")
+    rates = {"vision": 2e-5, "language": 2e-4, "other": 1e-4}
+    optimizer = torch.optim.AdamW(
+        [{"params": params, "lr": rates[key]} for key, params in groups.items() if params],
+        weight_decay=0.001,
+    )
+    collator = UnslothVisionDataCollator(
+        model, processor, resize="max", formatting_func=prepare_example,
+        train_on_responses_only=True, instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    )
+    probe = collator([dataset[0]])
+    labels = probe["labels"][0]
+    supervised = processor.tokenizer.decode(labels[labels != -100].tolist(), skip_special_tokens=False)
+    if rows[0]["answer"].strip() not in supervised:
+        raise ValueError(f"首条答案未完整参与训练，请检查模板或长度。监督文本为 {supervised!r}")
+    print("首条监督文本", repr(supervised))
+    del probe
+    config = SFTConfig(
+        output_dir=str(args.run / "checkpoints"), seed=args.seed, data_seed=args.seed,
+        dataloader_num_workers=0, per_device_train_batch_size=2, gradient_accumulation_steps=4,
+        num_train_epochs=1, warmup_ratio=0.05, lr_scheduler_type="linear",
+        learning_rate=2e-4, weight_decay=0.001, bf16=True, logging_steps=1,
+        save_strategy="no", report_to="none", remove_unused_columns=False,
+        dataset_text_field="", dataset_kwargs={"skip_prepare_dataset": True},
+        max_length=args.max_length,
+    )
+    trainer = SFTTrainer(model=model, processing_class=processor, data_collator=collator,
+                         train_dataset=dataset, optimizers=(optimizer, None), args=config)
+    trainer.train()
+    model.save_pretrained(str(adapter))
+    processor.save_pretrained(str(adapter))
+    print(adapter)
+
+
+if __name__ == "__main__":
+    main()
