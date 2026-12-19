@@ -187,4 +187,111 @@
   - ROUGE-L: 0.541022
   - Coverage: 1.0
 
+---
 
+# 4B 全量微调组（2026-12-19 起；不沿用上方 9B QLoRA 组的共同设定）
+
+## E-013 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调（非 QLoRA；未注明 16bit 量化）
+- 数据量：1000 条，1 epoch
+- 学习率：2e-5
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.840295
+  - BERTScore-P: 0.845558
+  - BERTScore-R: 0.837116
+  - BLEU: 27.1772
+  - ROUGE-L: 0.464796
+  - Coverage: 1.0
+
+## E-014 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：1000 条，2 epoch（相对 E-013 唯一变量：1→2 轮）
+- 学习率：2e-5
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.8346
+  - BERTScore-P: 0.840682
+  - BERTScore-R: 0.830599
+  - BLEU: 25.6455
+  - ROUGE-L: 0.452315
+  - Coverage: 1.0
+
+## E-015 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：1000 条，1 epoch
+- 学习率：2e-6（相对 E-013 唯一变量：2e-5 → 2e-6，降低 10×）
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.852714
+  - BERTScore-P: 0.851312
+  - BERTScore-R: 0.856074
+  - BLEU: 31.5292
+  - ROUGE-L: 0.495175
+  - Coverage: 1.0
+
+## E-016 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：1000 条，2 epoch（相对 E-015 唯一变量：1→2 轮）
+- 学习率：2e-6
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.852772
+  - BERTScore-P: 0.853855
+  - BERTScore-R: 0.853688
+  - BLEU: 31.2125
+  - ROUGE-L: 0.494156
+  - Coverage: 1.0
+
+## E-017 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：3000 条，1 epoch（相对 E-015 唯一变量：1000→3000 条）
+- 学习率：2e-6
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.858374
+  - BERTScore-P: 0.865658
+  - BERTScore-R: 0.852951
+  - BLEU: 32.1682
+  - ROUGE-L: 0.514841
+  - Coverage: 1.0
+
+## E-018 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：6000 条，1 epoch（相对 E-017 唯一变量：3000→6000 条）
+- 学习率：2e-6
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.861122
+  - BERTScore-P: 0.867007
+  - BERTScore-R: 0.857099
+  - BLEU: 33.1062
+  - ROUGE-L: 0.521017
+  - Coverage: 1.0
+
+## E-019 · 2026-12-19 · Qwen3.5-4B（全量微调）
+
+- 训练方式：全量微调
+- 数据量：3000 条，1 epoch
+- 学习率：5e-6（相对 E-017 唯一变量：2e-6 → 5e-6，×2.5）
+- per_device_train_batch_size = 8，gradient_accumulation_steps = 4（有效 batch size = 32）
+- MAX_SIDE：训练/评测 1024（按既定默认，待确认）
+- 指标：
+  - BERTScore-F1: 0.858451
+  - BERTScore-P: 0.865639
+  - BERTScore-R: 0.853098
+  - BLEU: 31.9793
+  - ROUGE-L: 0.514336
+  - Coverage: 1.0
