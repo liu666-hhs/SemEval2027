@@ -1,8 +1,41 @@
+import os
+import sys
+
+# 在 .py 文件中统一修改这一处，也可以设置环境变量 SFT_SEED。
+SEED = int(os.environ.get("SFT_SEED", "3407"))
+if not 0 <= SEED < 2**32:
+    raise ValueError("SFT_SEED 必须在 0 和 4294967295 之间")
+# 环境变量必须在 CUDA 初始化之前设置，哈希种子必须在解释器启动前生效。
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+if os.environ.get("PYTHONHASHSEED") != str(SEED):
+    os.environ["PYTHONHASHSEED"] = str(SEED)
+    if __name__ == "__main__" and "__file__" in globals() and os.path.isfile(__file__):
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    else:
+        print("当前解释器已经启动。若使用 Notebook，请在启动内核前设置 PYTHONHASHSEED。")
+
+import random
+import numpy as np
+import torch
+
+
+def fix_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    # 默认遇到非确定性算子时警告。STRICT_SEED=1 时遇到已知非确定性操作直接报错。
+    torch.use_deterministic_algorithms(True, warn_only=os.environ.get("STRICT_SEED") != "1")
+
+
+fix_seed(SEED)
+print(f"[seed] Python/NumPy/Torch/CUDA/LoRA/Trainer/data = {SEED}")
+
 import re
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os 
-import torch
 from PIL import Image
 import torch.nn.functional as F
 from unsloth import FastModel, FastVisionModel, UnslothVisionDataCollator
@@ -11,7 +44,7 @@ from datasets import Dataset,  Sequence, load_dataset
 from datasets import Dataset, Sequence, load_dataset, Image as HFImage
 from bert_score import score
 import bert_score.utils as bert_score_utils
-from eos_fix import cut_at_leak, resolve_eos_ids   # 修 <|im_end|> 停不下来的问题
+# from eos_fix import cut_at_leak, resolve_eos_ids   # 修 <|im_end|> 停不下来的问题
 from transformers import TrainerCallback
 
 _original_sent_encode = bert_score_utils.sent_encode
@@ -86,7 +119,7 @@ def prepare_example(example):
 
 bert_score_utils.sent_encode = _sent_encode_compat
 
-max_seq_length = 1900
+max_seq_length = 2000
 MAX_SIDE=1200
 w = load_dataset("parquet", data_files=r"/hy-tmp/ll/train_en.parquet",split="train")
 IMAGE_ROOT = r"/hy-tmp/ll/images_mena_train"
@@ -220,6 +253,7 @@ def load_image_column(example):
 
 w = w.select(range(N)) 
 dataset = w.map(load_image_column,num_proc=16)
+fix_seed(SEED)
 model, tokenizer = FastVisionModel.from_pretrained(
     model_name = r"/hy-tmp/models/Qwen3.5-9B",
     max_seq_length = max_seq_length,
@@ -240,7 +274,7 @@ model = FastVisionModel.get_peft_model(
     lora_dropout = 0.05,
     bias = "none",
     use_gradient_checkpointing = "unsloth", 
-    random_state = 3407,
+    random_state = SEED,
     use_rslora = False,               # We support rank stabilized LoRA
     loftq_config = None,               # And LoftQ   # Optional now! Can specify a list if needed
 )
@@ -248,9 +282,9 @@ FastVisionModel.for_training(model) # Enable for training!
 llrd_groups = build_llrd_param_groups(
     model,
     top_lr=2e-4,       # 顶层语言层 LoRA lr（原来你是全模型 1e-4）
-    decay=1,         # 数据 1000 条偏少，取 0.9 让底层更保守
+    decay=0.95,         # 数据 1000 条偏少，取 0.9 让底层更保守
     head_lr=1e-4,      # embed / lm_head 的 LoRA
-    vision_lr=2e-5,    # 视觉层也分层；不想分层就传 None（= head_lr）
+    vision_lr=1e-4,    # 视觉层也分层；不想分层就传 None（= head_lr）
     weight_decay=0.001,
 )
 
@@ -259,9 +293,9 @@ optimizer = torch.optim.AdamW(
     betas=(0.9, 0.999),
     eps=1e-8,
 )
-ema = LoRAEMA(model, beta=0.95, start_step=50)
+ema = LoRAEMA(model, beta=0.99, start_step=100)
 # 修改后（告诉它只计算 assistant 答案部分的 Loss）
-trainer =  RDropSFTTrainer(
+trainer =  SFTTrainer(
     model=model,
     tokenizer=tokenizer,
     data_collator=UnslothVisionDataCollator(
@@ -273,18 +307,20 @@ trainer =  RDropSFTTrainer(
         response_part="<|im_start|>assistant\n<think>\n\n</think>\n\n",
     ),
     train_dataset=dataset,
-    optimizers=(optimizer, None),   # ← 关键：传自定义 optimizer；scheduler 交给 Trainer 自动建
+    # optimizers=(optimizer, None),   # ← 关键：传自定义 optimizer；scheduler 交给 Trainer 自动建
     args=SFTConfig(
-        per_device_train_batch_size=2,
+        per_device_train_batch_size=8,
         gradient_accumulation_steps=4,
         warmup_ratio=0.05,
         num_train_epochs=1,
-        learning_rate=1e-4,          # 会被 optimizer 覆盖，保留无妨
+        learning_rate=5e-5,          # 会被 optimizer 覆盖，保留无妨
         logging_steps=1,
         # optim="adamw_8bit",        # ← 删掉或注释！与自定义 optimizer 冲突
         weight_decay=0.001,          # Trainer 里这个字段在自定义 optimizer 下不生效，仅保留兼容
         lr_scheduler_type="linear",
-        seed=3407,
+        seed=SEED,
+        data_seed=SEED,
+        dataloader_num_workers=0,
         output_dir="outputs",
         report_to="none",
         bf16=True,
@@ -295,6 +331,7 @@ trainer =  RDropSFTTrainer(
     ),
 )
 trainer.add_callback(EMACallback(ema, log_every=500))
+fix_seed(SEED)
 trainer.train()
 NORMAL_DIR = r"/hy-tmp/models/qwen3_5_lora210_model"
 EMA_DIR    = r"/hy-tmp/models/qwen3_5_lora210_ema"
