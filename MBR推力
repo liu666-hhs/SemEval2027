@@ -1,0 +1,275 @@
+"""E-024：E-023 checkpoint + MBR@5 推理脚本（单卡）。
+
+对每题采样 5 个候选（temperature/top_p 采样），用与评测一致的
+BERTScore(roberta-large) 对 5 个候选两两打分，取与其他 4 个候选
+平均 F1 最高的候选作为最终输出。
+
+用法（服务器上）：
+    python infer_mbr5.py
+可选环境变量：
+    MBR_SEED=3407      采样随机种子
+    BERT_DEVICE=cuda   BERTScorer 设备（显存不够可设为 cpu）
+"""
+import json
+import os
+import re
+
+import torch
+from PIL import Image
+from datasets import load_dataset
+from unsloth import FastVisionModel
+from bert_score import BERTScorer
+import bert_score.utils as bert_score_utils
+
+# ---- transformers 5 兼容补丁：bert_score 的 RoBERTa 分词器 sent_encode ----
+_original_sent_encode = bert_score_utils.sent_encode
+
+
+def _sent_encode_compat(tokenizer, sent):
+    if not sent.strip() and not hasattr(tokenizer, "build_inputs_with_special_tokens"):
+        return tokenizer.encode("", add_special_tokens=True)
+    return _original_sent_encode(tokenizer, sent)
+
+
+bert_score_utils.sent_encode = _sent_encode_compat
+
+# ---------------- 配置 ----------------
+SEED = int(os.environ.get("MBR_SEED", "3407"))
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+
+max_seq_length = 2000
+MAX_SIDE = 1200
+
+MODEL_DIR = r"/hy-tmp/models/qwen3_5_lora210_ema"   # E-023（EMA checkpoint）
+DATA_PATH = r"/hy-tmp/ll/devtest_en.parquet"
+IMAGE_ROOT = r"/hy-tmp/ll/images_mena_devtest"
+SUBSET_PATH = r"/hy-tmp/models/dev_en.parquet"
+OUT_PATH = r"/hy-tmp/models/prediction_mbr5.jsonl"       # 提交/评测用
+DEBUG_PATH = r"/hy-tmp/models/mbr5_debug.jsonl"          # 诊断用
+BERT_DEVICE = os.environ.get("BERT_DEVICE", "cuda")
+
+N = 1000                 # 与之前评测子集一致（devtest shuffle seed=3406 取前 1000）
+NUM_CANDIDATES = 20       # MBR@5
+BATCH_SIZE = 1           # 4 题 × 5 候选 = 20 条序列，与原 greedy batch=20 显存相当
+TEMPERATURE = 0.5
+TOP_P = 0.9
+MAX_NEW_TOKENS = 100
+ORACLE = True            # 若数据里有 answer，则同时记录 oracle F1（诊断用）
+
+
+def make_prompt(q):
+    return (
+        "You are a cultural knowledge assistant. You are given an image and a question about it.\n\n"
+        "Answer briefly and openly in 1-2 sentences. Your answer must be:\n"
+        "- Semantically correct\n"
+        "- Grounded in what is actually visible in the image\n"
+        "- Consistent with the cultural context of the image\n\n"
+        "Do not deviate from the question, and do not fabricate information.\n\n"
+        f"Question: {q}"
+    )
+
+
+def load_image(path):
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        if max(im.size) > MAX_SIDE:
+            im.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+        return im
+
+
+# 与训练脚本同一套 EOS 修复
+_EOS_CANDIDATES_TOKENS = ["<|im_end|>", "<|endoftext|>"]
+
+_LEAK_RE = re.compile(
+    r"(<\|\s*im_end\s*\|>|<\|\s*endoftext\s*\|>|<\|\s*im_start\s*\|>"
+    r"|</?think>|\n\s*(?:User|user|Assistant|assistant)\s*\n)"
+)
+
+
+def clean_answer(text: str) -> str:
+    """截断模型多续写的下一轮对话/模板残留。"""
+    return _LEAK_RE.split(text)[0].strip()
+
+
+def mbr_select(cands, scorer):
+    """返回 (chosen_idx, mbr_scores, avg_similarity) 。"""
+    valid_idx = [i for i, c in enumerate(cands) if c.strip()]
+    scores = [0.0] * len(cands)
+    if not valid_idx:
+        return 0, scores, 0.0
+    if len(valid_idx) == 1:
+        scores[valid_idx[0]] = 1.0
+        return valid_idx[0], scores, 1.0
+
+    valid = [cands[i] for i in valid_idx]
+    n = len(valid)
+    # bert_score.score(cands, refs) 是「按位置配对」，不是笛卡尔积：
+    # 要得到 n×n 的两两分数，需显式展开成 n² 对后 reshape 成 [n, n]。
+    pair_cands = [valid[i] for i in range(n) for _ in range(n)]
+    pair_refs = [valid[j] for _ in range(n) for j in range(n)]
+    _, _, F = scorer.score(pair_cands, pair_refs)   # 展平后长度为 n*n
+    F = F.detach().cpu().float().reshape(n, n).numpy().copy()
+    for k in range(n):
+        F[k, k] = 0.0
+    avg = F.sum(axis=1) / max(n - 1, 1)
+    best_local = int(avg.argmax())
+    for k, idx in enumerate(valid_idx):
+        scores[idx] = float(avg[k])
+    return valid_idx[best_local], scores, float(avg[best_local])
+
+
+def main():
+    model, tokenizer = FastVisionModel.from_pretrained(
+        model_name=MODEL_DIR,
+        max_seq_length=max_seq_length,
+        load_in_4bit=False,
+        load_in_16bit=True,
+        full_finetuning=False,
+        device_map="cuda",
+    )
+    pad_token_id = tokenizer.tokenizer.pad_token_id or tokenizer.tokenizer.eos_token_id
+    FastVisionModel.for_inference(model)
+    model.eval()
+
+    # 显式 EOS（<|im_end|> 不在 model.generation_config 里时防止续写下一轮）
+    _ids = [
+        tokenizer.tokenizer.convert_tokens_to_ids("<|im_end|>"),
+        tokenizer.tokenizer.convert_tokens_to_ids("<|endoftext|>"),
+        tokenizer.tokenizer.eos_token_id,
+        getattr(tokenizer, "eos_token_id", None),
+    ]
+    EOS_IDS = sorted({int(t) for t in _ids if isinstance(t, int) and t >= 0})
+    if pad_token_id is None:
+        pad_token_id = EOS_IDS[0]
+    print("EOS ids:", EOS_IDS, [tokenizer.tokenizer.decode([i]) for i in EOS_IDS])
+
+    w1 = load_dataset("parquet", data_files=DATA_PATH, split="train")
+    w1 = w1.shuffle(seed=3406)
+    w2 = w1.select(range(min(N, len(w1))))
+    w2.to_parquet(SUBSET_PATH)
+    print(f"评测子集 {len(w2)} 条，已保存到 {SUBSET_PATH}")
+
+    device = os.environ.get(
+        "BERT_DEVICE", "cuda" if torch.cuda.is_available() else "cpu"
+    )
+    BERT_MODEL_PATH = r"/hy-tmp/models/jhu-clspmmBERT-base"
+    print(f"加载 BERTScorer (mmBERT-base, device={device}) ...")
+
+    scorer = BERTScorer(
+        model_type=BERT_MODEL_PATH,   # 排行榜评测用本地 mmBERT-base
+        num_layers=17,                # 排行榜指定
+        batch_size=64,                # 排行榜指定
+        nthreads=4,
+        idf=False,                    # 关闭 IDF
+        device=device,
+        lang=None,                    # 多语言，不指定
+        rescale_with_baseline=False,  # 不重缩放
+        use_fast_tokenizer=True,      # mmBERT 用 fast
+    )
+
+    results, debug_records = [], []
+    dedup_sum, mbr_sim_sum, oracle_sum, oracle_n = 0, 0.0, 0.0, 0
+
+    for start in range(0, len(w2), BATCH_SIZE):
+        end = min(start + BATCH_SIZE, len(w2))
+        batch_rows = [w2[i] for i in range(start, end)]
+        b = len(batch_rows)
+
+        images, texts = [], []
+        for row in batch_rows:
+            images.append(load_image(os.path.join(IMAGE_ROOT, row["image"])))
+            texts.append(
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": [
+                        {"type": "image"},
+                        {"type": "text", "text": make_prompt(row["question"])},
+                    ]}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            )
+
+        tokenizer.tokenizer.padding_side = "left"
+        inputs = tokenizer(
+            images=images,
+            text=texts,
+            add_special_tokens=False,
+            return_tensors="pt",
+            padding=True,
+        ).to("cuda")
+
+        with torch.inference_mode():
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                generated_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    use_cache=True,
+                    do_sample=True,
+                    temperature=TEMPERATURE,
+                    top_p=TOP_P,
+                    num_return_sequences=NUM_CANDIDATES,
+                    eos_token_id=EOS_IDS,
+                    pad_token_id=pad_token_id,
+                )
+
+        prompt_len = inputs["input_ids"].shape[1]
+        gen_trimmed = generated_ids[:, prompt_len:]
+        flat_answers = tokenizer.batch_decode(
+            gen_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        del inputs, generated_ids, gen_trimmed
+        torch.cuda.empty_cache()
+
+        # 确保顺序是 [row0 的 5 个, row1 的 5 个, ...]
+        assert len(flat_answers) == b * NUM_CANDIDATES
+
+        for r, row in enumerate(batch_rows):
+            raw = flat_answers[r * NUM_CANDIDATES:(r + 1) * NUM_CANDIDATES]
+            cands = [clean_answer(x) for x in raw]
+            best_idx, mbr_scores, avg_sim = mbr_select(cands, scorer)
+            chosen = cands[best_idx]
+
+            results.append({"id": row["id"], "answer": chosen})
+            rec = {
+                "id": row["id"],
+                "candidates": cands,
+                "mbr_scores": mbr_scores,
+                "chosen_idx": best_idx,
+                "dedup": len(set(c for c in cands if c.strip())),
+            }
+            dedup_sum += rec["dedup"]
+            mbr_sim_sum += avg_sim
+
+            if ORACLE and "answer" in row and str(row["answer"]).strip():
+                ref = str(row["answer"]).strip()
+                valid = [c for c in cands if c.strip()]
+                if valid:
+                    _, _, Fo = scorer.score(valid, [ref] * len(valid))
+                    oracle = float(Fo.max().item())
+                    rec["oracle_f1"] = oracle
+                    oracle_sum += oracle
+                    oracle_n += 1
+            debug_records.append(rec)
+
+        print(f"[{end}/{len(w2)}] dedup={dedup_sum / end:.2f} "
+              f"mbr_sim={mbr_sim_sum / end:.4f}")
+
+    with open(OUT_PATH, "w", encoding="utf-8") as f:
+        for item in results:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    with open(DEBUG_PATH, "w", encoding="utf-8") as f:
+        for item in debug_records:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    print(f"完成：{len(results)} 条 -> {OUT_PATH}")
+    print(f"诊断 -> {DEBUG_PATH}")
+    print(f"平均去重候选数: {dedup_sum / max(len(w2), 1):.3f} / {NUM_CANDIDATES}")
+    print(f"平均 MBR 相似度: {mbr_sim_sum / max(len(w2), 1):.4f}")
+    if oracle_n:
+        print(f"Oracle F1 均值（5 候选中最好，参考用）: {oracle_sum / oracle_n:.6f}")
+
+
+if __name__ == "__main__":
+    main()
